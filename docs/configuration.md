@@ -55,6 +55,9 @@ EmulateTicket=true
 LobbyIsolation=true
 LobbyWorldwide=true
 LobbyTag=
+AchievementsEnabled=false
+AchievementsDefinitionsFile=steam_settings\achievements.json
+AchievementsUserStateFile=steam_settings\user_achievements.json
 ```
 
 | Key | What it does |
@@ -68,6 +71,9 @@ LobbyTag=
 | `LobbyIsolation` | Tag this game's lobbies and filter every lobby search on the tag. Default `true`. See below. |
 | `LobbyWorldwide` | Search lobbies worldwide unless the game picks a distance itself. Default `true`. |
 | `LobbyTag` | What the lobbies are tagged with. Default: `ogAppId`, or the exe name when there is none. |
+| `Achievements.Enabled` | Turn on achievement tracking under `[Achievements]`. Default `false`. |
+| `Achievements.DefinitionsFile` | Path to optional `achievements.json` definitions under `[Achievements]`. Default `steam_settings\achievements.json`. |
+| `Achievements.UserStateFile` | Path to per-user achievement state (written automatically) under `[Achievements]`. Default `steam_settings\user_achievements.json`. |
 
 **Without this file nothing is configured.** The core reports that on its
 first log line and every setting takes its default: AppID 480 with no
@@ -76,6 +82,30 @@ behaves as though you had not set anything up, which is a confusing way to
 spend an evening.
 
 Logs go to `%TEMP%\kryoto-online.log`. Both DLLs write to it, in order.
+
+### Achievement tracking
+
+KryotoOnline hooks the live Steam client's `ISteamUserStats` vtable so every
+`SetAchievement` / `GetAchievement` / `IndicateAchievementProgress` call is
+recorded to disk and survives game restarts. This is independent of the AppId
+spoof - tracking works even when `ogAppId` is unset.
+
+Enable it in `kryoto-online.ini`:
+
+```ini
+[Achievements]
+Enabled=true
+DefinitionsFile=steam_settings\achievements.json
+UserStateFile=steam_settings\user_achievements.json
+```
+
+- `steam_settings/achievements.json` (optional) lists achievement names to
+  track, plus `display_name`, `description`, and `hidden` flags. When absent,
+  every name passed to `SetAchievement` is tracked automatically.
+- `steam_settings/user_achievements.json` is written automatically with the
+  earned state, unlock timestamp, and progress for each achievement.
+
+State is keyed by internal achievement name and persists across game launches.
 
 ### `GetStubbedLol` and SteamStub
 

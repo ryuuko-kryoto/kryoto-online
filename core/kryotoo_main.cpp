@@ -47,12 +47,18 @@
 
 #include <atomic>
 #include <vector>
+#include <map>
+#include <string>
+#include <mutex>
+#include <chrono>
+#include <fstream>
 
 #include "kryotoo_abi.h"
 #include "kryotoo_config.h"
 #include "kryotoo_plugins.h"
 
 #include "../include/MinHook.h"
+#include "../include/sdk/isteamuserstats.h"
 
 // ============================================================
 // State
@@ -70,6 +76,675 @@ static bool g_MinHookUp = false;
 static bool g_StubHookOn = false;
 static bool g_StartedUp = false;
 
+static void Log(const char* fmt, ...);
+
+// ============================================================
+// Achievement tracking (gbe_fork-style persistence).
+//
+// KryotoOnline hooks the live Steam client's ISteamUserStats
+// vtable so every SetAchievement / GetAchievement /
+// IndicateAchievementProgress call is recorded to disk and
+// survives game restarts. Independent of the AppId spoof:
+// tracking works even when ogAppId is unset.
+// ============================================================
+
+namespace ach_json {
+
+struct Value {
+    enum Type { Null, False, True, Number, String, Array, Object } type = Null;
+    double num = 0;
+    std::string str;
+    std::vector<Value> arr;
+    std::map<std::string, Value> obj;
+
+    bool isObject() const { return type == Object; }
+    bool isArray() const { return type == Array; }
+    bool isString() const { return type == String; }
+    bool isNumber() const { return type == Number; }
+    bool isBool() const { return type == True || type == False; }
+    bool asBool() const { return type == True; }
+    double asNumber() const { return num; }
+    const std::string& asString() const { return str; }
+
+    const Value* find(const char* key) const {
+        if (!isObject()) return nullptr;
+        auto it = obj.find(key);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+};
+
+struct Parser {
+    const char* p;
+    const char* end;
+
+    Parser(const char* text) : p(text), end(text + strlen(text)) {}
+
+    void skipWs() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+
+    bool parse(Value& out) {
+        skipWs();
+        if (p >= end) return false;
+        switch (*p) {
+            case '{': return parseObject(out);
+            case '[': return parseArray(out);
+            case '"': return parseString(out);
+            case 't': return parseTrue(out);
+            case 'f': return parseFalse(out);
+            case 'n': return parseNull(out);
+            default:  return parseNumber(out);
+        }
+    }
+
+    bool parseObject(Value& out) {
+        if (*p != '{') return false;
+        out.type = Value::Object;
+        ++p; skipWs();
+        if (*p == '}') { ++p; return true; }
+        while (true) {
+            skipWs();
+            if (*p != '"') return false;
+            Value key;
+            if (!parseString(key)) return false;
+            skipWs();
+            if (*p != ':') return false;
+            ++p;
+            Value val;
+            if (!parse(val)) return false;
+            out.obj[key.str] = val;
+            skipWs();
+            if (*p == '}') { ++p; return true; }
+            if (*p != ',') return false;
+            ++p;
+        }
+    }
+
+    bool parseArray(Value& out) {
+        if (*p != '[') return false;
+        out.type = Value::Array;
+        ++p; skipWs();
+        if (*p == ']') { ++p; return true; }
+        while (true) {
+            Value val;
+            if (!parse(val)) return false;
+            out.arr.push_back(val);
+            skipWs();
+            if (*p == ']') { ++p; return true; }
+            if (*p != ',') return false;
+            ++p;
+        }
+    }
+
+    bool parseString(Value& out) {
+        if (*p != '"') return false;
+        ++p;
+        std::string s;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                ++p;
+                if (p >= end) return false;
+                switch (*p) {
+                    case '"':  s += '"'; break;
+                    case '\\': s += '\\'; break;
+                    case '/':  s += '/'; break;
+                    case 'b':  s += '\b'; break;
+                    case 'f':  s += '\f'; break;
+                    case 'n':  s += '\n'; break;
+                    case 'r':  s += '\r'; break;
+                    case 't':  s += '\t'; break;
+                    case 'u': {
+                        if (p + 4 >= end) return false;
+                        unsigned int cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char c = p[1 + i];
+                            cp <<= 4;
+                            if (c >= '0' && c <= '9') cp += c - '0';
+                            else if (c >= 'a' && c <= 'f') cp += c - 'a' + 10;
+                            else if (c >= 'A' && c <= 'F') cp += c - 'A' + 10;
+                            else return false;
+                        }
+                        p += 4;
+                        if (cp < 0x80) s += (char)cp;
+                        else if (cp < 0x800) { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 0x3F)); }
+                        else { s += (char)(0xE0 | (cp >> 12)); s += (char)(0x80 | ((cp >> 6) & 0x3F)); s += (char)(0x80 | (cp & 0x3F)); }
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                s += *p;
+            }
+            ++p;
+        }
+        if (p >= end) return false;
+        ++p;
+        out.type = Value::String;
+        out.str = s;
+        return true;
+    }
+
+    bool parseTrue(Value& out) {
+        if (strncmp(p, "true", 4) == 0) { p += 4; out.type = Value::True; return true; }
+        return false;
+    }
+
+    bool parseFalse(Value& out) {
+        if (strncmp(p, "false", 5) == 0) { p += 5; out.type = Value::False; return true; }
+        return false;
+    }
+
+    bool parseNull(Value& out) {
+        if (strncmp(p, "null", 4) == 0) { p += 4; out.type = Value::Null; return true; }
+        return false;
+    }
+
+    bool parseNumber(Value& out) {
+        const char* start = p;
+        if (*p == '-') ++p;
+        while (p < end && (*p >= '0' && *p <= '9')) ++p;
+        if (p < end && *p == '.') { ++p; while (p < end && (*p >= '0' && *p <= '9')) ++p; }
+        if (p < end && (*p == 'e' || *p == 'E')) { ++p; if (p < end && (*p == '+' || *p == '-')) ++p; while (p < end && (*p >= '0' && *p <= '9')) ++p; }
+        std::string numStr(start, p - start);
+        out.type = Value::Number;
+        out.num = std::stod(numStr);
+        return true;
+    }
+};
+
+std::string escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if ((unsigned char)c < 0x20) {
+                    char buf[8];
+                    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out;
+}
+
+std::string stringify(const Value& v, int indent = 0) {
+    std::string out;
+    std::string pad(indent * 2, ' ');
+    std::string pad2((indent + 1) * 2, ' ');
+    switch (v.type) {
+        case Value::Object:
+            out += "{\n";
+            if (!v.obj.empty()) {
+                bool first = true;
+                for (auto& kv : v.obj) {
+                    if (!first) out += ",\n";
+                    first = false;
+                    out += pad2 + "\"" + escape(kv.first) + "\": " + stringify(kv.second, indent + 1);
+                }
+                out += "\n" + pad;
+            }
+            out += "}";
+            break;
+        case Value::Array:
+            out += "[\n";
+            if (!v.arr.empty()) {
+                for (size_t i = 0; i < v.arr.size(); ++i) {
+                    if (i) out += ",\n";
+                    out += pad2 + stringify(v.arr[i], indent + 1);
+                }
+                out += "\n" + pad;
+            }
+            out += "]";
+            break;
+        case Value::String:
+            out += "\"" + escape(v.str) + "\"";
+            break;
+        case Value::Number:
+            if (v.num == (int)v.num)
+                out += std::to_string((int)v.num);
+            else
+                out += std::to_string(v.num);
+            break;
+        case Value::True:  out += "true"; break;
+        case Value::False: out += "false"; break;
+        case Value::Null:  out += "null"; break;
+    }
+    return out;
+}
+
+} // namespace ach_json
+
+struct AchievementState {
+    bool earned = false;
+    uint32_t unlockTime = 0;
+    uint32_t curProgress = 0;
+    uint32_t maxProgress = 0;
+};
+
+static char g_AchDefsPath[MAX_PATH] = { 0 };
+static char g_AchUserStatePath[MAX_PATH] = { 0 };
+static bool g_AchEnabled = false;
+static std::map<std::string, AchievementState> g_Achievements;
+static std::mutex g_AchMutex;
+static std::vector<std::string> g_DefNames;
+static std::map<std::string, bool> g_HiddenFlags;
+
+static void ResolveExeDir(char* out, size_t cch)
+{
+    if (cch == 0) return;
+    out[0] = '\0';
+
+    // GetModuleFileNameA(NULL) returns the running executable path.
+    // Falls back to the current directory if that fails (e.g. during
+    // early DLL init when the module handle isn't fully resolved yet).
+    if (GetModuleFileNameA(nullptr, out, (DWORD)cch) == 0 || out[0] == '\0')
+    {
+        GetCurrentDirectoryA((DWORD)cch, out);
+        return;
+    }
+
+    // Strip the filename and trailing backslash, keeping the directory.
+    PathRemoveFileSpecA(out);
+}
+
+static void BuildPath(char* out, size_t cch, const char* exeDir, const char* relPath)
+{
+    if (cch == 0) return;
+    out[0] = '\0';
+
+    // Absolute path? Use as-is.
+    if (relPath[0] == '\\' || relPath[0] == '/' ||
+        (relPath[0] && relPath[1] == ':'))
+    {
+        _snprintf_s(out, cch, _TRUNCATE, "%s", relPath);
+        return;
+    }
+
+    // Relative path? Resolve against exe dir.
+    if (exeDir[0])
+        _snprintf_s(out, cch, _TRUNCATE, "%s\\%s", exeDir, relPath);
+    else
+        _snprintf_s(out, cch, _TRUNCATE, "%s", relPath);
+}
+
+static void AchReadConfig()
+{
+    char exeDir[MAX_PATH] = { 0 };
+    ResolveExeDir(exeDir, sizeof(exeDir));
+
+    char iniPath[MAX_PATH] = { 0 };
+    _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%s\\kryoto-online.ini", exeDir);
+    if (GetFileAttributesA(iniPath) == INVALID_FILE_ATTRIBUTES) return;
+
+    char buf[512] = { 0 };
+    GetPrivateProfileStringA("Achievements", "Enabled", "false", buf, sizeof(buf), iniPath);
+    g_AchEnabled = (_stricmp(buf, "true") == 0 || _stricmp(buf, "1") == 0 ||
+                    _stricmp(buf, "yes") == 0 || _stricmp(buf, "on") == 0);
+
+    // Definitions file (optional). Default: steam_settings\achievements.json
+    // beside the executable. Relative paths resolve against the exe dir.
+    GetPrivateProfileStringA("Achievements", "DefinitionsFile", "", buf, sizeof(buf), iniPath);
+    if (buf[0])
+        BuildPath(g_AchDefsPath, sizeof(g_AchDefsPath), exeDir, buf);
+    else
+        BuildPath(g_AchDefsPath, sizeof(g_AchDefsPath), exeDir, "steam_settings\\achievements.json");
+
+    // User state file (auto-written). Default: steam_settings\user_achievements.json
+    GetPrivateProfileStringA("Achievements", "UserStateFile", "", buf, sizeof(buf), iniPath);
+    if (buf[0])
+        BuildPath(g_AchUserStatePath, sizeof(g_AchUserStatePath), exeDir, buf);
+    else
+        BuildPath(g_AchUserStatePath, sizeof(g_AchUserStatePath), exeDir, "steam_settings\\user_achievements.json");
+}
+
+static uint32_t AchNowUnix()
+{
+    return (uint32_t)std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static void AchLoadDefinitions()
+{
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_AchDefsPath, "rb") != 0 || !f) return;
+
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0) { fclose(f); return; }
+
+    std::vector<char> buf(len + 1);
+    size_t rd = fread(buf.data(), 1, len, f);
+    buf[rd] = '\0';
+    fclose(f);
+
+    ach_json::Value root;
+    ach_json::Parser p(buf.data());
+    if (!p.parse(root)) {
+        Log("[KryotoOnline] achievements: failed to parse %s", g_AchDefsPath);
+        return;
+    }
+
+    const ach_json::Value* arr = root.find("achievements");
+    const std::vector<ach_json::Value>* items = nullptr;
+    if (arr && arr->isArray()) items = &arr->arr;
+    else if (root.isArray()) items = &root.arr;
+
+    if (items) {
+        for (auto& v : *items) {
+            const ach_json::Value* name = v.find("name");
+            if (name && name->isString()) {
+                g_DefNames.push_back(name->asString());
+                if (const ach_json::Value* h = v.find("hidden"))
+                    g_HiddenFlags[name->asString()] = h->asBool();
+            }
+        }
+    }
+
+    Log("[KryotoOnline] achievements: loaded %zu definitions from %s", g_DefNames.size(), g_AchDefsPath);
+}
+
+static void AchLoadUserState()
+{
+    std::lock_guard<std::mutex> lock(g_AchMutex);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_AchUserStatePath, "rb") != 0 || !f) return;
+
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0) { fclose(f); return; }
+
+    std::vector<char> buf(len + 1);
+    size_t rd = fread(buf.data(), 1, len, f);
+    buf[rd] = '\0';
+    fclose(f);
+
+    ach_json::Value root;
+    ach_json::Parser p(buf.data());
+    if (!p.parse(root)) {
+        Log("[KryotoOnline] achievements: failed to parse %s", g_AchUserStatePath);
+        return;
+    }
+
+    if (!root.isObject()) return;
+
+    for (auto& kv : root.obj) {
+        const ach_json::Value* val = kv.second.find("earned");
+        AchievementState st;
+        st.earned = val ? val->asBool() : false;
+        const ach_json::Value* t = kv.second.find("unlock_time");
+        st.unlockTime = t ? (uint32_t)t->asNumber() : 0;
+        const ach_json::Value* cp = kv.second.find("cur_progress");
+        st.curProgress = cp ? (uint32_t)cp->asNumber() : 0;
+        const ach_json::Value* mp = kv.second.find("max_progress");
+        st.maxProgress = mp ? (uint32_t)mp->asNumber() : 0;
+        g_Achievements[kv.first] = st;
+    }
+
+    Log("[KryotoOnline] achievements: loaded %zu user states from %s", g_Achievements.size(), g_AchUserStatePath);
+}
+
+static void AchSaveUserStateLocked()
+{
+    char dir[MAX_PATH] = { 0 };
+    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s", g_AchUserStatePath);
+    char* slash = strrchr(dir, '\\');
+    if (slash) *slash = '\0';
+    CreateDirectoryA(dir, nullptr);
+
+    ach_json::Value root;
+    root.type = ach_json::Value::Object;
+    for (auto& kv : g_Achievements) {
+        ach_json::Value st;
+        st.type = ach_json::Value::Object;
+        st.obj["earned"].type = kv.second.earned ? ach_json::Value::True : ach_json::Value::False;
+        st.obj["unlock_time"].type = ach_json::Value::Number;
+        st.obj["unlock_time"].num = (double)kv.second.unlockTime;
+        st.obj["cur_progress"].type = ach_json::Value::Number;
+        st.obj["cur_progress"].num = (double)kv.second.curProgress;
+        st.obj["max_progress"].type = ach_json::Value::Number;
+        st.obj["max_progress"].num = (double)kv.second.maxProgress;
+        root.obj[kv.first] = st;
+    }
+
+    std::string text = ach_json::stringify(root) + "\n";
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_AchUserStatePath, "wb") != 0 || !f) {
+        Log("[KryotoOnline] achievements: failed to write %s", g_AchUserStatePath);
+        return;
+    }
+    fwrite(text.data(), 1, text.size(), f);
+    fclose(f);
+}
+
+static void AchSetState(const char* name, bool earned, uint32_t unlockTime)
+{
+    std::lock_guard<std::mutex> lock(g_AchMutex);
+    AchievementState& st = g_Achievements[name];
+    st.earned = earned;
+    if (earned && unlockTime != 0) st.unlockTime = unlockTime;
+    else if (!earned) st.unlockTime = 0;
+    AchSaveUserStateLocked();
+}
+
+static AchievementState* AchGetStateLocked(const char* name)
+{
+    auto it = g_Achievements.find(name);
+    return it == g_Achievements.end() ? nullptr : &it->second;
+}
+
+static bool AchIsKnown(const char* name)
+{
+    if (g_DefNames.empty()) return true;
+    for (auto& n : g_DefNames) if (n == name) return true;
+    return false;
+}
+
+static bool AchIsHidden(const char* name)
+{
+    auto it = g_HiddenFlags.find(name);
+    return it != g_HiddenFlags.end() && it->second;
+}
+
+// ---- ISteamUserStats vtable hooks ---------------------------
+//
+// Slot numbers for ISteamUserStats_INTERFACE_VERSION013:
+//   5  GetAchievement
+//   6  SetAchievement
+//   7  ClearAchievement
+//   8  GetAchievementAndUnlockTime
+//   9  StoreStats
+//  12  IndicateAchievementProgress
+// ============================================================
+
+#if defined(_M_IX86)
+#  define ACH_KCC       __fastcall
+#  define ACH_KTHIS     void* self, void* /*edx*/
+#  define ACH_KSELF(s)  s, nullptr
+#else
+#  define ACH_KCC
+#  define ACH_KTHIS     void* self
+#  define ACH_KSELF(s)  s
+#endif
+
+typedef bool(ACH_KCC* Fn_GetAchievement)(ACH_KTHIS, const char*, bool*);
+typedef bool(ACH_KCC* Fn_SetAchievement)(ACH_KTHIS, const char*);
+typedef bool(ACH_KCC* Fn_ClearAchievement)(ACH_KTHIS, const char*);
+typedef bool(ACH_KCC* Fn_GetAchievementAndUnlockTime)(ACH_KTHIS, const char*, bool*, uint32*);
+typedef bool(ACH_KCC* Fn_StoreStats)(ACH_KTHIS);
+typedef bool(ACH_KCC* Fn_IndicateAchievementProgress)(ACH_KTHIS, const char*, uint32, uint32);
+
+static Fn_GetAchievement                        g_OrigGetAchievement = nullptr;
+static Fn_SetAchievement                        g_OrigSetAchievement = nullptr;
+static Fn_ClearAchievement                      g_OrigClearAchievement = nullptr;
+static Fn_GetAchievementAndUnlockTime           g_OrigGetAchievementAndUnlockTime = nullptr;
+static Fn_StoreStats                            g_OrigStoreStats = nullptr;
+static Fn_IndicateAchievementProgress           g_OrigIndicateAchievementProgress = nullptr;
+
+static void* g_StatsIface = nullptr;
+static bool g_AchHooksInstalled = false;
+
+template <int I>
+static bool ACH_KCC Hooked_GetAchievement(ACH_KTHIS, const char* pchName, bool* pbAchieved)
+{
+    if (!g_AchEnabled || !pchName || !AchIsKnown(pchName) || !pbAchieved)
+        return g_OrigGetAchievement(ACH_KSELF(self), pchName, pbAchieved);
+
+    *pbAchieved = false;
+    AchievementState* st = AchGetStateLocked(pchName);
+    if (st) *pbAchieved = st->earned;
+    return true;
+}
+
+template <int I>
+static bool ACH_KCC Hooked_SetAchievement(ACH_KTHIS, const char* pchName)
+{
+    if (!g_AchEnabled || !pchName || !AchIsKnown(pchName))
+        return g_OrigSetAchievement(ACH_KSELF(self), pchName);
+
+    AchievementState* st = AchGetStateLocked(pchName);
+    if (!st || !st->earned) {
+        AchSetState(pchName, true, AchNowUnix());
+        Log("[KryotoOnline] achievements: %s unlocked", pchName);
+    }
+    return true;
+}
+
+template <int I>
+static bool ACH_KCC Hooked_ClearAchievement(ACH_KTHIS, const char* pchName)
+{
+    if (!g_AchEnabled || !pchName || !AchIsKnown(pchName))
+        return g_OrigClearAchievement(ACH_KSELF(self), pchName);
+
+    AchSetState(pchName, false, 0);
+    Log("[KryotoOnline] achievements: %s cleared", pchName);
+    return true;
+}
+
+template <int I>
+static bool ACH_KCC Hooked_GetAchievementAndUnlockTime(ACH_KTHIS, const char* pchName, bool* pbAchieved, uint32* punUnlockTime)
+{
+    if (!g_AchEnabled || !pchName || !AchIsKnown(pchName) || !pbAchieved)
+        return g_OrigGetAchievementAndUnlockTime(ACH_KSELF(self), pchName, pbAchieved, punUnlockTime);
+
+    *pbAchieved = false;
+    if (punUnlockTime) *punUnlockTime = 0;
+
+    AchievementState* st = AchGetStateLocked(pchName);
+    if (st) {
+        *pbAchieved = st->earned;
+        if (punUnlockTime) *punUnlockTime = st->unlockTime;
+    }
+    return true;
+}
+
+template <int I>
+static bool ACH_KCC Hooked_StoreStats(ACH_KTHIS)
+{
+    return g_OrigStoreStats(ACH_KSELF(self));
+}
+
+template <int I>
+static bool ACH_KCC Hooked_IndicateAchievementProgress(ACH_KTHIS, const char* pchName, uint32 nCurProgress, uint32 nMaxProgress)
+{
+    if (!g_AchEnabled || !pchName || !AchIsKnown(pchName))
+        return g_OrigIndicateAchievementProgress(ACH_KSELF(self), pchName, nCurProgress, nMaxProgress);
+
+    {
+        std::lock_guard<std::mutex> lock(g_AchMutex);
+        AchievementState& st = g_Achievements[pchName];
+        st.curProgress = nCurProgress;
+        st.maxProgress = nMaxProgress;
+    }
+    AchSaveUserStateLocked();
+    return g_OrigIndicateAchievementProgress(ACH_KSELF(self), pchName, nCurProgress, nMaxProgress);
+}
+
+static bool InstallAchievementHooks(const KryotoO_Interfaces* ifaces)
+{
+    if (!g_AchEnabled || g_AchHooksInstalled) return false;
+
+    void* stats = ifaces->GetInterface(STEAMUSERSTATS_INTERFACE_VERSION);
+    if (!stats) {
+        Log("[KryotoOnline] achievements: could not resolve ISteamUserStats");
+        return false;
+    }
+
+    g_StatsIface = stats;
+    void** vtable = *reinterpret_cast<void***>(stats);
+    if (!vtable) return false;
+
+    MH_STATUS s;
+
+    s = MH_CreateHook(vtable[5], (void*)&Hooked_GetAchievement<0>, (void**)&g_OrigGetAchievement);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: GetAchievement hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[5]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: GetAchievement enable failed: %d", s); return false; }
+
+    s = MH_CreateHook(vtable[6], (void*)&Hooked_SetAchievement<0>, (void**)&g_OrigSetAchievement);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: SetAchievement hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[6]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: SetAchievement enable failed: %d", s); return false; }
+
+    s = MH_CreateHook(vtable[7], (void*)&Hooked_ClearAchievement<0>, (void**)&g_OrigClearAchievement);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: ClearAchievement hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[7]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: ClearAchievement enable failed: %d", s); return false; }
+
+    s = MH_CreateHook(vtable[8], (void*)&Hooked_GetAchievementAndUnlockTime<0>, (void**)&g_OrigGetAchievementAndUnlockTime);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: GetAchievementAndUnlockTime hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[8]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: GetAchievementAndUnlockTime enable failed: %d", s); return false; }
+
+    s = MH_CreateHook(vtable[9], (void*)&Hooked_StoreStats<0>, (void**)&g_OrigStoreStats);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: StoreStats hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[9]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: StoreStats enable failed: %d", s); return false; }
+
+    s = MH_CreateHook(vtable[12], (void*)&Hooked_IndicateAchievementProgress<0>, (void**)&g_OrigIndicateAchievementProgress);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: IndicateAchievementProgress hook failed: %d", s); return false; }
+    s = MH_EnableHook(vtable[12]);
+    if (s != MH_OK) { Log("[KryotoOnline] achievements: IndicateAchievementProgress enable failed: %d", s); return false; }
+
+    g_AchHooksInstalled = true;
+    Log("[KryotoOnline] achievements: ISteamUserStats vtable hooks installed");
+    return true;
+}
+
+static void DisableAchievementHooks()
+{
+    if (g_StatsIface) {
+        void** vtable = *reinterpret_cast<void***>(g_StatsIface);
+        if (vtable) {
+            MH_DisableHook(vtable[5]);
+            MH_DisableHook(vtable[6]);
+            MH_DisableHook(vtable[7]);
+            MH_DisableHook(vtable[8]);
+            MH_DisableHook(vtable[9]);
+            MH_DisableHook(vtable[12]);
+        }
+    }
+    g_AchHooksInstalled = false;
+}
+
+// ============================================================
+// Patch 1: SteamStub
+//
+// Original approach from DenuvoSanctuary, in Rust; this is the
+// same idea rewritten to live inside the DLL that needs it.
+//
 /// Logging goes through the proxy so both halves land in one file
 /// in one order. A null logger is normal when the core is loaded
 /// by something that does not provide one; it must never crash.
@@ -111,9 +786,7 @@ static bool EnsureMinHook()
     return true;
 }
 
-// ============================================================
-// Patch 1: SteamStub
-//
+// //
 // Original approach from DenuvoSanctuary, in Rust; this is the
 // same idea rewritten to live inside the DLL that needs it.
 //
@@ -794,6 +1467,18 @@ extern "C" int32_t __cdecl KryotoO_Startup(const KryotoO_Host* host, KryotoO_Con
     g_OgAppId = g_Config.OgAppId();
     g_Dlc = g_Config.UnlockDlc();
 
+    AchReadConfig();
+    if (g_AchEnabled)
+    {
+        AchLoadDefinitions();
+        AchLoadUserState();
+        Log("[KryotoOnline] achievements: enabled (defs=%s state=%s)", g_AchDefsPath, g_AchUserStatePath);
+    }
+    else
+    {
+        Log("[KryotoOnline] achievements: disabled");
+    }
+
     // There is something to spoof only when the real AppId is known
     // and is not the one Steam is being told. With no ogAppId, or with
     // ogAppId == AppId, the client already answers with the truth.
@@ -811,10 +1496,10 @@ extern "C" int32_t __cdecl KryotoO_Startup(const KryotoO_Host* host, KryotoO_Con
     else
         Log("[KryotoOnline] No kryoto-online.ini beside the executable; using defaults");
 
-    Log("[KryotoOnline] AppId=%u ogAppId=%u dlc=%zu ticket=%d stub=%d lobbyTag=%s worldwide=%d",
+    Log("[KryotoOnline] AppId=%u ogAppId=%u dlc=%zu ticket=%d stub=%d lobbyTag=%s worldwide=%d ach=%d",
         g_ForcedAppId, g_OgAppId, g_Dlc.size(),
         (int)g_Config.EmulateTicket(), (int)g_Config.SteamStubEnabled(),
-        g_LobbyIsolation ? g_LobbyTagValue : "(off)", (int)g_LobbyWorldwide);
+        g_LobbyIsolation ? g_LobbyTagValue : "(off)", (int)g_LobbyWorldwide, (int)g_AchEnabled);
 
     outCfg->AppId = g_ForcedAppId;
     outCfg->OgAppId = g_OgAppId;
@@ -861,18 +1546,17 @@ extern "C" void __cdecl KryotoO_InstallHooks(const KryotoO_Interfaces* ifaces)
     if (!g_StartedUp || !ifaces || ifaces->StructSize != sizeof(KryotoO_Interfaces) || !ifaces->GetInterface)
         return;
 
-    if (!g_SpoofOn && g_Dlc.empty() && !g_LobbyIsolation && !g_LobbyWorldwide)
-    {
-        Log("[KryotoOnline] Client hooks not needed (ogAppId=%u AppId=%u, no DLC, lobby filtering off)",
-            g_OgAppId, g_ForcedAppId);
-        return;
-    }
-
     if (!EnsureMinHook())
         return;
 
     size_t before = g_HookedTargets.size();
     InstallClientHooks(ifaces);
+
+    // Achievement tracking works even without a spoof - it only
+    // needs ISteamUserStats from the live client (not the game server).
+    if (!ifaces->IsGameServer)
+        InstallAchievementHooks(ifaces);
+
     Log("[KryotoOnline] %s hooks: %zu new, %zu total",
         ifaces->IsGameServer ? "Game server" : "Client",
         g_HookedTargets.size() - before, g_HookedTargets.size());
@@ -888,6 +1572,8 @@ extern "C" uint32_t __cdecl KryotoO_InitPlugins(const void* pluginCtx)
 
 extern "C" void __cdecl KryotoO_Shutdown(void)
 {
+    DisableAchievementHooks();
+
     g_Plugins.Shutdown();
 
     if (g_StubHookOn)
