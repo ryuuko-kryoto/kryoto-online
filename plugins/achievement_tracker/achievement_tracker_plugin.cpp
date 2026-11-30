@@ -40,9 +40,12 @@
 
 #include "../../include/MinHook.h"
 #include "../../include/kryoto_plugin.h"
+#include "../../include/sdk/isteamclient.h"
 #include "../../include/sdk/isteamuserstats.h"
 
 #define LOG(...) do { if (g_Log) g_Log(__VA_ARGS__); } while (0)
+
+static KRYOTO_LogFn g_Log = nullptr;
 
 // ============================================================
 // Minimal JSON parser/writer
@@ -674,8 +677,6 @@ static bool InstallStatsHooks()
 // ============================================================
 // Plugin ABI entry points
 // ============================================================
-static KRYOTO_LogFn g_Log = nullptr;
-
 extern "C" __declspec(dllexport) int __cdecl KRYOTO_PluginInit(const KRYOTO_PluginContext* ctx)
 {
     if (!ctx) return 1;
